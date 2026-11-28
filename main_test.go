@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -84,6 +85,13 @@ func fixture(t *testing.T) env {
 		}
 		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
 			t.Fatal(err)
+		}
+		// each entry is written when its session starts
+		if m := session.FindStringSubmatch(filepath.Base(filepath.Dir(path))); m != nil {
+			secs, _ := strconv.ParseInt(m[1], 10, 64)
+			if err := os.Chtimes(path, time.Unix(secs, 0), time.Unix(secs, 0)); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	mem := func(owner string, parts ...string) string {
@@ -240,6 +248,36 @@ func TestShowAndNotes(t *testing.T) {
 	}
 	if _, errs, code := smooth(e, "", "show", "ffffffff"); code != 1 || !strings.Contains(errs, "run find again") {
 		t.Errorf("an unknown id should say how to recover: %d %s", code, errs)
+	}
+}
+
+// A correction written late in a session that started before the corrected file's session is
+// dated by its file, so it is still listed under the facts it corrects.
+func TestDatedByFile(t *testing.T) {
+	e := fixture(t)
+	late := filepath.Join(e.store, "dirs", "home", "Projects", "proj2", leaf, "web", "1700000010-early", "late.md")
+	if err := os.MkdirAll(filepath.Dir(late), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(late, []byte("## Correction to `api/1700000050-standing-notes/rules.md`: SQLite is gone\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	written := time.Unix(1700100000, 0) // 2023-11-16, after rules.md (1700000050)
+	if err := os.Chtimes(late, written, written); err != nil {
+		t.Fatal(err)
+	}
+	out, _, _ := smooth(e, "", "notes", "api", "rules")
+	id := strings.Fields(strings.Split(out, "\n")[1])[0]
+	if out, _, _ := smooth(e, "", "show", id); !strings.Contains(out, "2023-11-16 correction · Correction to `api/1700000050-standing-notes/rules.md`: SQLite is gone") {
+		t.Errorf("the late correction should be listed, dated by its file:\n%s", out)
+	}
+	// the corrected file grows after the correction was written: the correction stays listed
+	rules := filepath.Join(e.store, "dirs", "home", "Projects", "proj2", leaf, "api", "1700000050-standing-notes", "rules.md")
+	if err := os.Chtimes(rules, time.Unix(1700200000, 0), time.Unix(1700200000, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if out, _, _ := smooth(e, "", "show", id); !strings.Contains(out, "SQLite is gone") {
+		t.Errorf("a cited file that grows later should keep its later facts:\n%s", out)
 	}
 }
 

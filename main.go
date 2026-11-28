@@ -285,8 +285,8 @@ type fact struct {
 	id, rel, project string // rel is the path inside its memory
 	mem              int    // index into the scopes; 0 is the nearest
 	about            []string
-	when             time.Time
-	note             bool // a standing note
+	when, start      time.Time // when its file was written, when its session began
+	note             bool      // a standing note
 	heading, body    string
 }
 
@@ -329,12 +329,18 @@ func load(mems []memory) ([]fact, []int, error) {
 			if stamp == nil || !strings.HasSuffix(path, ".md") {
 				return nil
 			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
 			data, err := os.ReadFile(path)
 			if err != nil {
 				return err
 			}
 			rel, _ := filepath.Rel(m.dir, path)
-			got := parse(i, filepath.ToSlash(rel), stamp[1], string(data))
+			// ponytail: dated by the file, since a session runs for days; a copy that drops file times
+			// (a git checkout, plain cp) dates every fact at the copy, so read the session stamp then.
+			got := parse(i, filepath.ToSlash(rel), stamp[1], info.ModTime(), string(data))
 			counts[i] += len(got)
 			facts = append(facts, got...)
 			return nil
@@ -347,11 +353,11 @@ func load(mems []memory) ([]fact, []int, error) {
 }
 
 // parse splits one entry into its facts: a fact starts at "## " outside a code fence.
-func parse(mem int, rel, stamp, text string) []fact {
+func parse(mem int, rel, stamp string, when time.Time, text string) []fact {
 	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	parts := strings.Split(rel, "/")
 	secs, _ := strconv.ParseInt(stamp, 10, 64)
-	base := fact{mem: mem, rel: rel, when: time.Unix(secs, 0)}
+	base := fact{mem: mem, rel: rel, when: when, start: time.Unix(secs, 0)}
 	base.note = strings.HasSuffix(parts[len(parts)-2], "-standing-notes")
 	if len(parts) >= 3 {
 		base.project = parts[0]
@@ -576,13 +582,14 @@ func rank(facts []fact, args []string) (hits []hit, ts []string) {
 
 var correction = regexp.MustCompile(`(?i)\bcorrect(ion|ions|s)\b|supersed`)
 
-// laters are newer facts in the same memory, in another file, that name f's file or id.
+// laters are facts in the same memory, in another file, written after f's session began, that name
+// f's file or id: the citation shows the order, and a cited file may grow after it.
 func laters(facts []fact, f *fact) []*fact {
 	path := strings.TrimSuffix(f.rel, ".md")
 	var out []*fact
 	for i := range facts {
 		g := &facts[i]
-		if g.mem != f.mem || g.rel == f.rel || !g.when.After(f.when) {
+		if g.mem != f.mem || g.rel == f.rel || !g.when.After(f.start) {
 			continue
 		}
 		if strings.Contains(g.heading, path) || strings.Contains(g.body, path) ||
