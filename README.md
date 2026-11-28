@@ -1,3 +1,3 @@
 # smooth
 
-KISS local agent memory.
+KISS local AI agent memory.
