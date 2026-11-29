@@ -397,7 +397,7 @@ func talk(t *testing.T, e env, lines ...string) map[string]reply {
 			continue // a notification gets no reply
 		}
 		if !sc.Scan() {
-			t.Fatalf("no reply to %s: code %d, stderr %q", l, <-code, errs.String())
+			t.Fatalf("no reply to %s: %v, code %d, stderr %q", l, sc.Err(), <-code, errs.String())
 		}
 		var r reply
 		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
@@ -408,6 +408,8 @@ func talk(t *testing.T, e env, lines ...string) map[string]reply {
 	inW.Close()
 	if sc.Scan() {
 		t.Errorf("a line nobody asked for: %s", sc.Text())
+	} else if err := sc.Err(); err != nil {
+		t.Errorf("reading the replies: %v", err)
 	}
 	if c := <-code; c != 0 || errs.Len() > 0 {
 		t.Fatalf("mcp: code %d, stderr %q", c, errs.String())

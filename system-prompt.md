@@ -1,0 +1,30 @@
+## Memory: `smooth`
+
+`smooth` keeps what agents verified as markdown facts, per directory plus one global memory: a
+directory reads its own memory, its ancestors' and the global one. Read facts through it, never
+the files whole. Its MCP tools, where loaded, are the same commands; `smooth` missing is a loud
+failure, not a reason to skip the memory.
+
+**Before a task**, search with two or three of the task's own identifiers, and say in your first
+message what you searched and what came back:
+
+    smooth find <term> <term> [-p <project>]   # ranked facts, one line each: ~ lacks a term, * standing note, ! corrected later
+    smooth show <id> [<id>…]                   # one whole fact, and the later facts that cite or correct it
+    smooth notes [<project> [<file>]]          # standing notes: the projects, a project's files, a file's rules
+
+A hit is a lead, not the truth: run its Evidence recheck before acting on it. Search again before
+reporting anything absent, and retry a miss with the other word for the thing.
+
+**After a task**, save what you verified. `smooth new` is the whole save: never a file written by
+hand, nothing recorded anywhere else.
+
+    smooth new [-p <project>] <topic> <task> -   # the entry on stdin; prints the path it made
+    smooth new -g <topic> <task> -               # what holds everywhere: the global memory
+
+In a tree with no memory, the first save makes one at its git root. An entry has one `## `
+heading per fact, a sentence that names its key identifier, then **Trap**, **Evidence**
+(repo@commit or version, the lines or the command and its output, and a recheck that works in a
+fresh clone) and **Apply**. A later task of the session passes the printed
+`<unix-timestamp>-<topic>` as its topic. A fact that no longer holds gets a new one headed
+"Correction to" with the old file and id; an entry is never edited. Never a token, key, cookie or
+env file's contents. A task that taught nothing writes nothing.

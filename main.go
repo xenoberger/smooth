@@ -4,6 +4,7 @@ package main
 
 import (
 	"crypto/sha1"
+	_ "embed"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -102,7 +103,8 @@ func run(e env, args []string, in io.Reader, out, errw io.Writer) int {
 	}
 	root.AddCommand(find, show, notes, create,
 		cmd("dirs", "every directory that has a memory", func([]string) (string, error) { return e.dirs() }),
-		cmd("mcp", "the same five as MCP tools on stdio", func([]string) (string, error) { return "", serve(e, in, out) }))
+		cmd("mcp", "the same five as MCP tools on stdio", func([]string) (string, error) { return "", serve(e, in, out) }),
+		cmd("print-system-prompt", "what to add to ~/.claude/CLAUDE.md to use smooth everywhere", func([]string) (string, error) { return systemPrompt, nil }))
 	root.SetArgs(args)
 	root.SetOut(out)
 	root.SetErr(errw)
@@ -831,6 +833,11 @@ func keys(m map[string]int) []string {
 	sort.Strings(out)
 	return out
 }
+
+// systemPrompt is what print-system-prompt prints for ~/.claude/CLAUDE.md.
+//
+//go:embed system-prompt.md
+var systemPrompt string
 
 var slug = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
