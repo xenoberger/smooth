@@ -6,7 +6,6 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"io/fs"
@@ -19,19 +18,11 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/spf13/cobra"
 )
 
 const version = "0.1.0"
-
-const usage = `smooth: memory by directory. A directory reads its own, its ancestors' and the global one.
-
-  smooth find  [-C dir] [-p project] [-n 8] term...       ranked facts, one line each
-  smooth show  [-C dir] id...                             one whole fact
-  smooth notes [-C dir] [project [file]]                  standing notes
-  smooth new   [-C dir] [-g] [-p project] topic task [-]  start an entry; "-" reads it from stdin
-  smooth dirs                                             every directory that has a memory
-  smooth mcp                                              the same five as MCP tools on stdio
-`
 
 // leaf is the folder under a directory's key that holds its entries.
 const leaf = "_memory"
@@ -76,59 +67,47 @@ func realEnv() (env, error) {
 	return env{home: home, store: store, cwd: cwd, now: time.Now}, nil
 }
 
-// flags each command accepts, by letter.
-var accepts = map[string]string{"find": "Cpn", "show": "C", "notes": "C", "new": "Cpg", "dirs": "", "mcp": ""}
-
 func run(e env, args []string, in io.Reader, out, errw io.Writer) int {
-	if len(args) == 0 {
-		fmt.Fprint(errw, usage)
-		return 2
+	var dir, project string
+	var n int
+	var global bool
+	// cmd makes a command that prints what its operation returns.
+	cmd := func(use, short string, op func([]string) (string, error)) *cobra.Command {
+		return &cobra.Command{Use: use, Short: short, RunE: func(_ *cobra.Command, a []string) error {
+			text, err := op(a)
+			fmt.Fprint(out, text)
+			return err
+		}}
 	}
-	cmd := args[0]
-	allowed, ok := accepts[cmd]
-	if !ok {
-		fmt.Fprint(errw, usage)
-		return 2
-	}
-	fl := flag.NewFlagSet("smooth "+cmd, flag.ContinueOnError)
-	fl.SetOutput(errw)
-	dir := fl.String("C", "", "read from this directory's point of view")
-	project := fl.String("p", "", "project, or several separated by commas")
-	n := fl.Int("n", 8, "how many facts to print")
-	global := fl.Bool("g", false, "the global memory")
-	if err := fl.Parse(flagsFirst(args[1:])); err != nil {
-		return 2
-	}
-	stray := ""
-	fl.Visit(func(f *flag.Flag) {
-		if !strings.Contains(allowed, f.Name) {
-			stray = f.Name
-		}
+	find := cmd("find term...", "ranked facts, one line each", func(a []string) (string, error) { return e.find(dir, project, n, a) })
+	show := cmd("show id...", "one whole fact", func(a []string) (string, error) { return e.show(dir, a) })
+	notes := cmd("notes [project [file]]", "standing notes", func(a []string) (string, error) { return e.notes(dir, a) })
+	create := cmd("new topic task [-]", `start an entry; "-" reads it from stdin`, func(a []string) (string, error) {
+		return e.newEntry(dir, global, project, a, in)
 	})
-	if stray != "" {
-		fmt.Fprintf(errw, "smooth: %s takes no -%s\n", cmd, stray)
-		return 2
+	for _, c := range []*cobra.Command{find, show, notes, create} {
+		c.Flags().StringVarP(&dir, "dir", "C", "", "read from this directory's point of view")
 	}
-	rest := fl.Args()
-	var text string
-	var err error
-	switch cmd {
-	case "find":
-		text, err = e.find(*dir, *project, *n, rest)
-	case "show":
-		text, err = e.show(*dir, rest)
-	case "notes":
-		text, err = e.notes(*dir, rest)
-	case "new":
-		text, err = e.newEntry(*dir, *global, *project, rest, in)
-	case "dirs":
-		text, err = e.dirs()
-	case "mcp":
-		err = serve(e, in, out)
+	for _, c := range []*cobra.Command{find, create} {
+		c.Flags().StringVarP(&project, "project", "p", "", "project, or several separated by commas")
 	}
-	fmt.Fprint(out, text)
+	find.Flags().IntVarP(&n, "limit", "n", 8, "how many facts to print")
+	create.Flags().BoolVarP(&global, "global", "g", false, "the global memory")
+	root := &cobra.Command{
+		Use:               "smooth",
+		Short:             "memory by directory. A directory reads its own, its ancestors' and the global one.",
+		SilenceErrors:     true,
+		SilenceUsage:      true,
+		CompletionOptions: cobra.CompletionOptions{DisableDefaultCmd: true},
+	}
+	root.AddCommand(find, show, notes, create,
+		cmd("dirs", "every directory that has a memory", func([]string) (string, error) { return e.dirs() }),
+		cmd("mcp", "the same five as MCP tools on stdio", func([]string) (string, error) { return "", serve(e, in, out) }))
+	root.SetArgs(args)
+	root.SetOut(out)
+	root.SetErr(errw)
 	var m miss
-	switch {
+	switch err := root.Execute(); {
 	case errors.As(err, &m):
 		fmt.Fprintln(errw, m)
 		return 1
@@ -137,29 +116,6 @@ func run(e env, args []string, in io.Reader, out, errw io.Writer) int {
 		return 2
 	}
 	return 0
-}
-
-// flagsFirst moves flags ahead of the terms, since package flag stops at the first plain word.
-func flagsFirst(args []string) []string {
-	var flags, rest []string
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			rest = append(rest, args[i+1:]...)
-			break
-		}
-		if len(a) < 2 || a[0] != '-' {
-			rest = append(rest, a)
-			continue
-		}
-		flags = append(flags, a)
-		name := strings.TrimLeft(a, "-")
-		if strings.Contains("Cpn", name) && len(name) == 1 && i+1 < len(args) {
-			i++
-			flags = append(flags, args[i])
-		}
-	}
-	return append(append(flags, "--"), rest...)
 }
 
 // ---- where memories live

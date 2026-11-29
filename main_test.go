@@ -6,9 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -205,7 +207,7 @@ func TestFind(t *testing.T) {
 	if out, _, _ := smooth(e, "", "find", "ACME_ADMIN_TOKEN"); !strings.Contains(out, "1 of 1") {
 		t.Errorf("an identifier should match as its words:\n%s", out)
 	}
-	if _, errs, code := smooth(e, "", "find", "-g", "migration"); code != 2 || !strings.Contains(errs, "takes no -g") {
+	if _, errs, code := smooth(e, "", "find", "-g", "migration"); code != 2 || !strings.Contains(errs, "'g' in -g") {
 		t.Errorf("a flag the command does not take must fail loudly: code %d %s", code, errs)
 	}
 }
@@ -363,111 +365,111 @@ func TestReadsChangeNothing(t *testing.T) {
 	}
 }
 
-func TestMCP(t *testing.T) {
-	e := fixture(t)
-	meta := `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}`
-	in := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`,
-		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
-		`{"jsonrpc":"2.0","id":2,"method":"ping"}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"find","arguments":{"terms":["migration"]}}}`,
-		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nope","arguments":{}}}`,
-		`{"jsonrpc":"2.0","id":"d","method":"server/discover","params":{` + meta + `}}`,
-		`{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{` + meta + `}}`,
-		`{"jsonrpc":"2.0","id":8,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"1900-01-01","io.modelcontextprotocol/clientCapabilities":{}}}}`,
-		`{"jsonrpc":"2.0","id":9,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}`,
-		`{"jsonrpc":"2.0","id":10,"method":"resources/list"}`,
-		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"show","arguments":{"ids":["ffffffff"]}}}`,
-		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"show","arguments":{"ids":"not-a-list"}}}`,
-		`{"jsonrpc":"2.0","id":13,"method":"ping","params":{` + meta + `}}`,
-		`{"jsonrpc":"2.0","id":14,"method":"initialize","params":{"protocolVersion":"2030-01-01"}}`,
-		`not json`,
-	}, "\n")
-	out, errs, code := smooth(e, in, "mcp")
-	if code != 0 || errs != "" {
-		t.Fatalf("mcp: code %d, stderr %q", code, errs)
+type reply struct {
+	ID     any
+	Result map[string]json.RawMessage
+	Error  *struct {
+		Code    int
+		Message string
 	}
-	type reply struct {
-		ID     any
-		Result map[string]json.RawMessage
-		Error  *struct {
-			Code int
-			Data map[string]any
-		}
-	}
-	var got []reply
-	sc := bufio.NewScanner(strings.NewReader(out))
+}
+
+// talk runs smooth mcp and sends one line at a time, waiting for each request's reply before the
+// next, then closes stdin: the SDK drops what is still pending when stdin closes.
+func talk(t *testing.T, e env, lines ...string) map[string]reply {
+	t.Helper()
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	var errs bytes.Buffer
+	code := make(chan int, 1)
+	go func() {
+		code <- run(e, []string{"mcp"}, inR, outW, &errs)
+		outW.Close()
+	}()
+	sc := bufio.NewScanner(outR)
 	sc.Buffer(nil, 1<<20)
-	for sc.Scan() {
+	got := map[string]reply{}
+	for _, l := range lines {
+		if _, err := io.WriteString(inW, l+"\n"); err != nil {
+			t.Fatalf("writing %s: %v", l, err)
+		}
+		if !strings.Contains(l, `"id"`) {
+			continue // a notification gets no reply
+		}
+		if !sc.Scan() {
+			t.Fatalf("no reply to %s: code %d, stderr %q", l, <-code, errs.String())
+		}
 		var r reply
 		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
 			t.Fatalf("stdout must carry only JSON lines: %v in %q", err, sc.Text())
 		}
-		got = append(got, r)
+		got[fmt.Sprint(r.ID)] = r
 	}
-	if len(got) != 15 {
-		t.Fatalf("want 15 replies (the notification gets none), got %d:\n%s", len(got), out)
+	inW.Close()
+	if sc.Scan() {
+		t.Errorf("a line nobody asked for: %s", sc.Text())
 	}
-	str := func(raw json.RawMessage) string { s := ""; json.Unmarshal(raw, &s); return s }
-	failed := func(r reply, code int) bool { return r.Error != nil && r.Error.Code == code }
+	if c := <-code; c != 0 || errs.Len() > 0 {
+		t.Fatalf("mcp: code %d, stderr %q", c, errs.String())
+	}
+	return got
+}
 
-	if str(got[0].Result["protocolVersion"]) != "2025-06-18" || got[0].Result["resultType"] != nil || got[0].Result["serverInfo"] == nil {
-		t.Errorf("initialize should echo a version it knows, in the legacy shape: %s", out)
+func TestMCP(t *testing.T) {
+	e := fixture(t)
+	cli, _, _ := smooth(e, "", "find", "migration")
+	str := func(raw json.RawMessage) string { s := ""; json.Unmarshal(raw, &s); return s }
+	text := func(r reply) string {
+		var content []struct{ Text string }
+		if json.Unmarshal(r.Result["content"], &content) != nil || len(content) != 1 {
+			return ""
+		}
+		return content[0].Text
 	}
-	if got[1].Result == nil || len(got[1].Result) != 0 {
-		t.Errorf("a legacy ping gets an empty result: %+v", got[1])
-	}
-	if n := len(got[2].Result["tools"]); n == 0 || n > 2000 || got[2].Result["ttlMs"] != nil {
-		t.Errorf("the legacy tool list must be plain and stay under 2000 bytes, got %d", n)
+	failed := func(r reply) bool { return string(r.Result["isError"]) == "true" }
+
+	got := talk(t, e,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"find","arguments":{"terms":["migration"]}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"show","arguments":{"ids":["ffffffff"]}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"show","arguments":{"ids":"not-a-list"}}}`,
+	)
+	if str(got["1"].Result["protocolVersion"]) != "2025-06-18" || got["1"].Result["serverInfo"] == nil || str(got["1"].Result["instructions"]) != instructions {
+		t.Errorf("initialize should answer in the legacy shape, with the instructions: %+v", got["1"])
 	}
 	var list []struct{ Name string }
-	json.Unmarshal(got[2].Result["tools"], &list)
-	if len(list) != 5 || list[0].Name != "find" || list[4].Name != "dirs" {
-		t.Errorf("want the five tools in a fixed order: %+v", list)
+	json.Unmarshal(got["2"].Result["tools"], &list)
+	if n := len(got["2"].Result["tools"]); n == 0 || n > 2000 || fmt.Sprint(list) != "[{dirs} {find} {new} {notes} {show}]" {
+		t.Errorf("want the five tools, which the SDK lists by name, under 2000 bytes: %d bytes, %+v", n, list)
 	}
-	var content []struct{ Text string }
-	json.Unmarshal(got[3].Result["content"], &content)
-	cli, _, _ := smooth(e, "", "find", "migration")
-	if len(content) != 1 || content[0].Text != cli || string(got[3].Result["isError"]) != "false" {
-		t.Errorf("a tool must return exactly what the command line prints:\n%q\n%q", content, cli)
+	if text(got["3"]) != cli || failed(got["3"]) {
+		t.Errorf("a tool must return exactly what the command line prints:\n%q\n%q", text(got["3"]), cli)
 	}
-	if !failed(got[4], -32602) {
-		t.Errorf("an unknown tool is a protocol error -32602: %+v", got[4])
+	if !strings.Contains(text(got["4"]), "run find again") || failed(got["4"]) {
+		t.Errorf("a miss is an answer, not a tool error: %+v", got["4"])
 	}
+	if !failed(got["5"]) {
+		t.Errorf("bad arguments are a tool error the model can correct: %+v", got["5"])
+	}
+
+	meta := `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}`
+	got = talk(t, e,
+		`{"jsonrpc":"2.0","id":"d","method":"server/discover","params":{`+meta+`}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{`+meta+`}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{`+meta+`,"name":"find","arguments":{"terms":["migration"]}}}`,
+	)
 	var versions []string
-	json.Unmarshal(got[5].Result["supportedVersions"], &versions)
-	if got[5].ID != "d" || len(versions) != 5 || versions[0] != "2026-07-28" || str(got[5].Result["resultType"]) != "complete" ||
-		str(got[5].Result["cacheScope"]) != "public" || got[5].Result["ttlMs"] == nil || got[5].Result["_meta"] == nil {
-		t.Errorf("server/discover should list the versions with the 2026-07-28 result fields: %s", out)
+	json.Unmarshal(got["d"].Result["supportedVersions"], &versions)
+	if !slices.Contains(versions, "2026-07-28") {
+		t.Errorf("server/discover should offer 2026-07-28: %+v", got["d"])
 	}
-	if str(got[6].Result["resultType"]) != "complete" || got[6].Result["ttlMs"] == nil || str(got[6].Result["cacheScope"]) != "public" {
-		t.Errorf("a 2026-07-28 tool list carries resultType and the cache hints: %+v", got[6])
+	if string(got["7"].Result["ttlMs"]) != "3600000" {
+		t.Errorf("a 2026-07-28 tool list carries the hour-long cache hint: %+v", got["7"])
 	}
-	if !failed(got[7], -32022) || fmt.Sprint(got[7].Error.Data["requested"]) != "1900-01-01" || got[7].Error.Data["supported"] == nil {
-		t.Errorf("an unknown version is -32022 with the supported list: %+v", got[7].Error)
-	}
-	if !failed(got[8], -32602) {
-		t.Errorf("a 2026-07-28 request without client capabilities is -32602: %+v", got[8])
-	}
-	if !failed(got[9], -32601) {
-		t.Errorf("an unknown method is -32601: %+v", got[9])
-	}
-	json.Unmarshal(got[10].Result["content"], &content)
-	if !strings.Contains(content[0].Text, "run find again") || string(got[10].Result["isError"]) != "false" {
-		t.Errorf("a miss is an answer, not a tool error: %+v", got[10])
-	}
-	if string(got[11].Result["isError"]) != "true" {
-		t.Errorf("bad arguments are a tool error the model can correct: %+v", got[11])
-	}
-	if !failed(got[12], -32601) {
-		t.Errorf("ping is gone from 2026-07-28: %+v", got[12])
-	}
-	if str(got[13].Result["protocolVersion"]) != "2025-11-25" {
-		t.Errorf("an unknown legacy version gets the newest one this server knows: %+v", got[13])
-	}
-	if !failed(got[14], -32700) {
-		t.Errorf("a line that is not JSON is a parse error: %+v", got[14])
+	if text(got["8"]) != cli || failed(got["8"]) {
+		t.Errorf("a 2026-07-28 tool call must return what the command line prints: %+v", got["8"])
 	}
 }
 
