@@ -325,6 +325,58 @@ func TestNew(t *testing.T) {
 	}
 }
 
+func TestAssets(t *testing.T) {
+	e := fixture(t)
+	sub := filepath.Join(e.home, "Projects", "proj3", "sub")
+	put := func(path, text string, mode os.FileMode) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(filepath.Join(e.home, "dump.sh"), "echo raw\n", 0o755)
+	put(filepath.Join(e.home, "run", "logs", "a.log"), "a\n", 0o644)
+	body := "## A fact with a dump beside it\n\n**Apply:** read the dump.\n"
+	session := filepath.Join(e.store, "dirs", "home", "Projects", "proj3", leaf, "1800000000-probe")
+	at := filepath.Join(e.store, "assets", "dirs", "home", "Projects", "proj3", "1800000000-probe")
+	out, errs, code := smooth(e, body, "new", "-C", sub, "probe", "x", "-", "-a", "~/dump.sh", "--asset", filepath.Join(e.home, "run"))
+	if code != 0 || !strings.HasSuffix(out, filepath.Join(session, "x.md")+"\n"+filepath.Join(at, "dump.sh")+"\n"+filepath.Join(at, "run")+"\n") {
+		t.Fatalf("new -a should copy each asset beside the entry and print its path: %d %s\n%s", code, errs, out)
+	}
+	if info, err := os.Stat(filepath.Join(at, "dump.sh")); err != nil || info.Mode().Perm()&0o100 == 0 {
+		t.Errorf("a file asset keeps its mode: %v %v", info, err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(at, "run", "logs", "a.log")); string(data) != "a\n" {
+		t.Errorf("a folder asset is copied whole: %q", data)
+	}
+	for _, c := range []struct{ task, asset, says string }{
+		{"y", "~/dump.sh", "never overwrites"},
+		{"z", "~/nowhere", "no asset"},
+	} {
+		_, errs, code := smooth(e, body, "new", "-C", sub, "1800000000-probe", c.task, "-", "-a", c.asset)
+		if code != 2 || !strings.Contains(errs, c.says) || exists(filepath.Join(session, c.task+".md")) {
+			t.Errorf("a refused asset (%s) must fail loudly and write no entry: %d %s", c.asset, code, errs)
+		}
+	}
+	out, _, _ = smooth(e, "", "find", "-C", sub, "dump")
+	id := strings.Fields(strings.Split(out, "\n")[1])[0]
+	if out, _, _ := smooth(e, "", "show", "-C", sub, id); !strings.Contains(out, "assets: "+at+"/  dump.sh run/\n") {
+		t.Errorf("show should list the session's assets:\n%s", out)
+	}
+	if out, _, code := smooth(e, body, "new", "-g", "-p", "tools", "probe", "q", "-", "-a", "~/dump.sh"); code != 0 ||
+		!strings.Contains(out, filepath.Join(e.store, "assets", "global", "tools", "1800000000-probe", "dump.sh")) {
+		t.Errorf("-g keeps its assets under assets/global: %d\n%s", code, out)
+	}
+	gone := filepath.Join(e.store, "assets", "dirs", "home", "Projects", "gone")
+	put(filepath.Join(gone, "1700000000-old", "x.txt"), "x", 0o644)
+	if out, _, _ := smooth(e, "", "dirs"); !strings.Contains(out, ", and mv "+gone+" ") {
+		t.Errorf("dirs should say how to re-key a gone directory's assets too:\n%s", out)
+	}
+}
+
 func TestDirs(t *testing.T) {
 	e := fixture(t)
 	out, _, code := smooth(e, "", "dirs")
@@ -456,11 +508,17 @@ func TestMCP(t *testing.T) {
 		t.Errorf("bad arguments are a tool error the model can correct: %+v", got["5"])
 	}
 
+	asset := filepath.Join(e.home, "mcp.txt")
+	if err := os.WriteFile(asset, []byte("m"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	quoted, _ := json.Marshal(asset)
 	meta := `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}`
 	got = talk(t, e,
 		`{"jsonrpc":"2.0","id":"d","method":"server/discover","params":{`+meta+`}}`,
 		`{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{`+meta+`}}`,
 		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{`+meta+`,"name":"find","arguments":{"terms":["migration"]}}}`,
+		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{`+meta+`,"name":"new","arguments":{"topic":"m","task":"x","project":"api","body":"## An MCP fact\n","assets":[`+string(quoted)+`]}}}`,
 	)
 	var versions []string
 	json.Unmarshal(got["d"].Result["supportedVersions"], &versions)
@@ -472,6 +530,9 @@ func TestMCP(t *testing.T) {
 	}
 	if text(got["8"]) != cli || failed(got["8"]) {
 		t.Errorf("a 2026-07-28 tool call must return what the command line prints: %+v", got["8"])
+	}
+	if want := filepath.Join(e.store, "assets", "dirs", "home", "Projects", "proj2", "api", "1800000000-m", "mcp.txt"); !strings.Contains(text(got["9"]), want) || failed(got["9"]) {
+		t.Errorf("new over MCP copies its assets: %+v", got["9"])
 	}
 }
 

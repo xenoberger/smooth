@@ -72,6 +72,7 @@ func run(e env, args []string, in io.Reader, out, errw io.Writer) int {
 	var dir, project string
 	var n int
 	var global bool
+	var assets []string
 	// cmd makes a command that prints what its operation returns.
 	cmd := func(use, short string, op func([]string) (string, error)) *cobra.Command {
 		return &cobra.Command{Use: use, Short: short, RunE: func(_ *cobra.Command, a []string) error {
@@ -84,7 +85,7 @@ func run(e env, args []string, in io.Reader, out, errw io.Writer) int {
 	show := cmd("show id...", "one whole fact", func(a []string) (string, error) { return e.show(dir, a) })
 	notes := cmd("notes [project [file]]", "standing notes", func(a []string) (string, error) { return e.notes(dir, a) })
 	create := cmd("new topic task [-]", `start an entry; "-" reads it from stdin`, func(a []string) (string, error) {
-		return e.newEntry(dir, global, project, a, in)
+		return e.newEntry(dir, global, project, a, in, assets)
 	})
 	for _, c := range []*cobra.Command{find, show, notes, create} {
 		c.Flags().StringVarP(&dir, "dir", "C", "", "read from this directory's point of view")
@@ -94,12 +95,12 @@ func run(e env, args []string, in io.Reader, out, errw io.Writer) int {
 	}
 	find.Flags().IntVarP(&n, "limit", "n", 8, "how many facts to print")
 	create.Flags().BoolVarP(&global, "global", "g", false, "the global memory")
+	create.Flags().StringArrayVarP(&assets, "asset", "a", nil, "a file or folder to copy beside the entry; repeatable")
 	root := &cobra.Command{
-		Use:               "smooth",
-		Short:             "memory by directory. A directory reads its own, its ancestors' and the global one.",
-		SilenceErrors:     true,
-		SilenceUsage:      true,
-		CompletionOptions: cobra.CompletionOptions{DisableDefaultCmd: true},
+		Use:           "smooth",
+		Short:         "memory by directory. A directory reads its own, its ancestors' and the global one.",
+		SilenceErrors: true,
+		SilenceUsage:  true,
 	}
 	root.AddCommand(find, show, notes, create,
 		cmd("dirs", "every directory that has a memory", func([]string) (string, error) { return e.dirs() }),
@@ -162,9 +163,18 @@ func (e env) unkey(k string) string {
 }
 
 type memory struct {
-	label string // "global", or the owning directory's base name
-	owner string // the directory it belongs to; empty for global
-	dir   string // where its files are, symlinks resolved
+	label  string // "global", or the owning directory's base name
+	owner  string // the directory it belongs to; empty for global
+	dir    string // where its files are, symlinks resolved
+	assets string // where its assets are, outside the memory
+}
+
+// assetRoot is where a directory memory keeps its assets, or the global one's for "".
+func (e env) assetRoot(owner string) string {
+	if owner == "" {
+		return filepath.Join(e.store, "assets", "global")
+	}
+	return filepath.Join(e.store, "assets", "dirs", e.key(owner))
 }
 
 // scopes lists what a directory reads: its own memory, each ancestor's, then the global one.
@@ -177,7 +187,7 @@ func (e env) scopes(start string) ([]memory, error) {
 			if err != nil {
 				return nil, fmt.Errorf("the memory of %s points nowhere: %v", e.tilde(d), err)
 			}
-			out = append(out, memory{filepath.Base(d), d, real})
+			out = append(out, memory{filepath.Base(d), d, real, e.assetRoot(d)})
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
 		}
@@ -186,7 +196,7 @@ func (e env) scopes(start string) ([]memory, error) {
 		}
 	}
 	if real, err := filepath.EvalSymlinks(filepath.Join(e.store, "global")); err == nil {
-		out = append(out, memory{"global", "", real})
+		out = append(out, memory{"global", "", real, e.assetRoot("")})
 	}
 	return out, nil
 }
@@ -730,6 +740,17 @@ func (e env) show(dir string, ids []string) (string, error) {
 			place = mems[f.mem].label + ":" + place
 		}
 		fmt.Fprintf(&b, "%s · %s\n## %s\n\n%s\n", place, day(f), f.heading, f.body)
+		at := filepath.Join(mems[f.mem].assets, filepath.Dir(f.rel))
+		if items, err := os.ReadDir(at); err == nil && len(items) > 0 {
+			names := make([]string, len(items))
+			for i, it := range items {
+				names[i] = it.Name()
+				if it.IsDir() {
+					names[i] += "/"
+				}
+			}
+			fmt.Fprintf(&b, "assets: %s/  %s\n", e.tilde(at), strings.Join(names, " "))
+		}
 		for i, g := range laters(all, f) {
 			if i == 6 {
 				break
@@ -857,7 +878,7 @@ date: YYYY-MM-DD
 **Apply:** <what to do differently next time>
 `
 
-func (e env) newEntry(dir string, global bool, project string, rest []string, in io.Reader) (string, error) {
+func (e env) newEntry(dir string, global bool, project string, rest []string, in io.Reader, assets []string) (string, error) {
 	if len(rest) < 2 || len(rest) > 3 || (len(rest) == 3 && rest[2] != "-") {
 		return "", errors.New(`new takes a topic and a task, and "-" to read the entry from stdin`)
 	}
@@ -870,12 +891,13 @@ func (e env) newEntry(dir string, global bool, project string, rest []string, in
 		s := string(data)
 		body = &s
 	}
-	return e.create(dir, global, project, rest[0], rest[1], body)
+	return e.create(dir, global, project, rest[0], rest[1], body, assets)
 }
 
 // create starts an entry in the nearest directory memory, or the global one, making the
-// directory's memory at the git root when the tree has none. It never overwrites.
-func (e env) create(dir string, global bool, project, topic, task string, body *string) (string, error) {
+// directory's memory at the git root when the tree has none, and copies its assets beside it
+// outside the memory. It never overwrites.
+func (e env) create(dir string, global bool, project, topic, task string, body *string, assets []string) (string, error) {
 	task = strings.TrimSuffix(task, ".md")
 	names := []string{topic, task}
 	if project != "" {
@@ -889,8 +911,21 @@ func (e env) create(dir string, global bool, project, topic, task string, body *
 	if body != nil && !strings.HasPrefix(*body, "## ") && !strings.Contains(*body, "\n## ") {
 		return "", errors.New(`an entry needs at least one "## " fact`)
 	}
+	var srcs []string // checked before anything is written, so a refused save writes nothing
+	seen := map[string]bool{}
+	for _, a := range assets {
+		src := e.abs(a)
+		if a == "" || !exists(src) {
+			return "", fmt.Errorf("no asset %q", a)
+		}
+		if seen[filepath.Base(src)] {
+			return "", fmt.Errorf("two assets named %s", filepath.Base(src))
+		}
+		seen[filepath.Base(src)] = true
+		srcs = append(srcs, src)
+	}
 	start := e.abs(dir)
-	root, note := filepath.Join(e.store, "global"), ""
+	root, aroot, note := filepath.Join(e.store, "global"), e.assetRoot(""), ""
 	if !global {
 		mems, err := e.scopes(start)
 		if err != nil {
@@ -899,7 +934,7 @@ func (e env) create(dir string, global bool, project, topic, task string, body *
 		root = ""
 		for _, m := range mems {
 			if m.owner != "" {
-				root = m.dir
+				root, aroot = m.dir, m.assets
 				break
 			}
 		}
@@ -908,7 +943,7 @@ func (e env) create(dir string, global bool, project, topic, task string, body *
 			if strings.Contains(owner+string(filepath.Separator), string(filepath.Separator)+leaf+string(filepath.Separator)) {
 				return "", fmt.Errorf("%s is a reserved name, so %s can have no memory", leaf, owner)
 			}
-			root = filepath.Join(e.store, "dirs", e.key(owner), leaf)
+			root, aroot = filepath.Join(e.store, "dirs", e.key(owner), leaf), e.assetRoot(owner)
 			note = "created the memory of " + e.tilde(owner) + "\n"
 			if gone := e.orphanNote(mems); gone != "" {
 				note += gone + "\n"
@@ -939,6 +974,12 @@ func (e env) create(dir string, global bool, project, topic, task string, body *
 		text = fill(text, project, e.now())
 	}
 	path := filepath.Join(root, project, name, task+".md")
+	at := filepath.Join(aroot, project, name)
+	for _, src := range srcs {
+		if dst := filepath.Join(at, filepath.Base(src)); exists(dst) {
+			return "", fmt.Errorf("%s exists, and smooth never overwrites", dst)
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
@@ -956,7 +997,43 @@ func (e env) create(dir string, global bool, project, topic, task string, body *
 	if err := f.Close(); err != nil {
 		return "", err
 	}
-	return note + path + "\n", nil
+	out := note + path + "\n"
+	for _, src := range srcs {
+		dst := filepath.Join(at, filepath.Base(src))
+		if err := copyAsset(src, dst); err != nil {
+			return "", fmt.Errorf("wrote %s, then %w", path, err)
+		}
+		out += dst + "\n"
+	}
+	return out, nil
+}
+
+// copyAsset copies a file, keeping its mode, or a whole folder to dst, which must not exist.
+func copyAsset(src, dst string) error {
+	info, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return os.CopyFS(dst, os.DirFS(src))
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(f, in); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // gitRoot is the nearest directory at or above dir that holds .git, else dir itself.
@@ -1011,6 +1088,9 @@ func (e env) dirs() (string, error) {
 		fmt.Fprintf(&b, "%s  %s", e.tilde(o.owner), count(o.at))
 		if _, err := os.Stat(o.owner); err != nil {
 			fmt.Fprintf(&b, "  directory gone; to re-key: mv %s %s", filepath.Dir(o.at), filepath.Join(e.store, "dirs", "home", "<its new path>"))
+			if a := e.assetRoot(o.owner); exists(a) {
+				fmt.Fprintf(&b, ", and mv %s %s", a, filepath.Join(e.store, "assets", "dirs", "home", "<its new path>"))
+			}
 		}
 		b.WriteString("\n")
 	}

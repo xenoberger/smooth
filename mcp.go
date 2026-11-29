@@ -25,8 +25,8 @@ var tools = []*mcp.Tool{
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string"}},"dir":{"type":"string"}},"required":["ids"]}`), Annotations: readOnly},
 	{Name: "notes", Description: "Standing notes: the projects; with project, its files; with file, that file's rules.",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"project":{"type":"string"},"file":{"type":"string"},"dir":{"type":"string"}}}`), Annotations: readOnly},
-	{Name: "new", Description: "Save what you verified: body is the entry, markdown with one '## ' heading per fact followed by Trap, Evidence and Apply. Without body it writes a skeleton. Returns the path; never overwrites. global writes to the global memory.",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"topic":{"type":"string"},"task":{"type":"string"},"body":{"type":"string"},"project":{"type":"string"},"global":{"type":"boolean"},"dir":{"type":"string"}},"required":["topic","task"]}`)},
+	{Name: "new", Description: "Save what you verified: body is the entry, markdown with one '## ' heading per fact followed by Trap, Evidence and Apply. Without body it writes a skeleton. Returns the path; never overwrites. global writes to the global memory; assets are files or folders copied beside it.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"topic":{"type":"string"},"task":{"type":"string"},"body":{"type":"string"},"project":{"type":"string"},"global":{"type":"boolean"},"assets":{"type":"array","items":{"type":"string"}},"dir":{"type":"string"}},"required":["topic","task"]}`)},
 	{Name: "dirs", Description: "List every directory that has a memory.",
 		InputSchema: json.RawMessage(`{"type":"object","additionalProperties":false}`), Annotations: readOnly},
 }
@@ -63,6 +63,7 @@ func (e env) call(name string, raw json.RawMessage) (text string, failed bool) {
 		Body    *string  `json:"body"`
 		Limit   int      `json:"limit"`
 		Global  bool     `json:"global"`
+		Assets  []string `json:"assets"`
 	}
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &a); err != nil {
@@ -85,7 +86,7 @@ func (e env) call(name string, raw json.RawMessage) (text string, failed bool) {
 		}
 		text, err = e.notes(a.Dir, args)
 	case "new":
-		text, err = e.create(a.Dir, a.Global, a.Project, a.Topic, a.Task, a.Body)
+		text, err = e.create(a.Dir, a.Global, a.Project, a.Topic, a.Task, a.Body, a.Assets)
 	case "dirs":
 		text, err = e.dirs()
 	}

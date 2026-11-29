@@ -20,8 +20,10 @@ hand, nothing recorded anywhere else.
 
     smooth new [-p <project>] <topic> <task> -   # the entry on stdin; prints the path it made
     smooth new -g <topic> <task> -               # what holds everywhere: the global memory
+    smooth new … - -a <file> [-a <folder>]       # assets, copied beside the entry; show lists them
 
-In a tree with no memory, the first save makes one at its git root. An entry has one `## `
+In a tree with no memory, the first save makes one at its git root. Anything binary, a raw dump
+or a file over about 50 KB is an asset, never part of the entry. An entry has one `## `
 heading per fact, a sentence that names its key identifier, then **Trap**, **Evidence**
 (repo@commit or version, the lines or the command and its output, and a recheck that works in a
 fresh clone) and **Apply**. A later task of the session passes the printed
